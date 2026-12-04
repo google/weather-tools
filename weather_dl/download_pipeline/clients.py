@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import os
+import random
 import time
 import typing as t
 import warnings
@@ -32,7 +33,16 @@ from ecmwfapi import api
 
 from .config import Config, optimize_selection_partition
 from .manifest import Manifest, Stage
-from .util import download_with_aria2, retry_with_exponential_backoff
+from .util import StaleDownloadUrlError, download_with_aria2, retry_with_exponential_backoff
+
+# CDS caches results per request, and a cached download URL can expire (HTTP 403/404).
+# Re-sending the same request (including a fixed `nocache`, as set by `no_cache=true` in
+# parsers.py) returns the same expired URL, so the retry uses a new random `nocache`, which
+# was verified to return a fresh URL for the datasets below. Other datasets skip this retry.
+_CDS_NOCACHE_DATASETS = frozenset({
+    'reanalysis-era5-single-levels',
+    'reanalysis-era5-pressure-levels',
+})
 
 warnings.simplefilter(
     "ignore", category=urllib3.connectionpool.InsecureRequestWarning)
@@ -83,7 +93,8 @@ class SplitCDSRequest():
         self.__cds_client.info("Downloading %s to %s (%s)", url, path, cds_api.bytes_to_string(size))
         start = time.time()
 
-        download_with_aria2(url, path)
+        # Fail fast on HTTP 403/404 so CdsClient.retrieve() can request a fresh URL.
+        download_with_aria2(url, path, raise_stale_url_error=True)
 
         elapsed = time.time() - start
         if elapsed:
@@ -136,7 +147,8 @@ class CdsClient(Client):
             error_callback=self.logger.error,
         )
         selection_ = optimize_selection_partition(selection)
-        with StdoutLogger(self.logger, level=logging.DEBUG):
+
+        def _fetch_and_download(req_selection: t.Dict) -> None:
             manifest.set_stage(Stage.FETCH)
             precise_fetch_start_time = (
                 datetime.datetime.utcnow()
@@ -144,7 +156,7 @@ class CdsClient(Client):
                 .isoformat(timespec='seconds')
             )
             manifest.prev_stage_precise_start_time = precise_fetch_start_time
-            result = c.fetch(selection_, dataset)
+            result = c.fetch(req_selection, dataset)
             manifest.set_stage(Stage.DOWNLOAD)
             precise_download_start_time = (
                 datetime.datetime.utcnow()
@@ -153,6 +165,29 @@ class CdsClient(Client):
             )
             manifest.prev_stage_precise_start_time = precise_download_start_time
             c.download(result, target=output)
+
+        with StdoutLogger(self.logger, level=logging.DEBUG):
+            try:
+                _fetch_and_download(selection_)
+            except StaleDownloadUrlError as err:
+                # When giving up here, raise RuntimeError: Fetcher retries it with exponential
+                # backoff (re-submitting the request), but does not retry StaleDownloadUrlError.
+                if dataset not in _CDS_NOCACHE_DATASETS:
+                    raise RuntimeError(f'Stale CDS download URL for {dataset!r}.') from err
+                nocache_token = str(random.randint(100000, 999999))
+                alt_selection = {**selection_, 'nocache': nocache_token}
+                self.logger.warning(
+                    'Stale CDS download URL for %r (%s); retrying once with nocache=%s.',
+                    dataset,
+                    err,
+                    nocache_token,
+                )
+                try:
+                    _fetch_and_download(alt_selection)
+                except StaleDownloadUrlError as retry_err:
+                    raise RuntimeError(
+                        f'Stale CDS download URL persisted for {dataset!r} after nocache retry.'
+                    ) from retry_err
 
     @property
     def license_url(self):

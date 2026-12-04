@@ -39,7 +39,18 @@ LONGITUDE_RANGE = (-180, 180)
 GLOBAL_COVERAGE_AREA = [90, -180, -90, 180]
 
 
+# aria2c exit code for HTTP 404 (Resource not found); HTTP 403 exits with 22 and logs status=403.
+_ARIA2_EXIT_RESOURCE_NOT_FOUND = 3
+
+
+class StaleDownloadUrlError(Exception):
+    """Raised when a download URL returns HTTP 403 or 404."""
+
+
 def _retry_if_valid_input_but_server_or_socket_error_and_timeout_filter(exception) -> bool:
+    # Fail fast so callers can re-fetch a fresh URL instead of retrying a dead one.
+    if isinstance(exception, StaleDownloadUrlError):
+        return False
     if isinstance(exception, socket.timeout):
         return True
     if isinstance(exception, TimeoutError):
@@ -196,9 +207,14 @@ def generate_md5_hash(input: str) -> str:
     return hashlib.md5(input.encode('utf-8')).hexdigest()
 
 
-def download_with_aria2(url: str, path: str) -> None:
+def download_with_aria2(url: str, path: str, raise_stale_url_error: bool = False) -> None:
     """Downloads a file from the given URL using the `aria2c` command-line utility,
-    with options set to improve download speed and reliability."""
+    with options set to improve download speed and reliability.
+
+    If `raise_stale_url_error` is True, an HTTP 403/404 response raises `StaleDownloadUrlError`
+    (which is not retried) so the caller can request a fresh URL. Otherwise, the original
+    `CalledProcessError` is re-raised, preserving the existing retry behavior.
+    """
     dir_path, file_name = os.path.split(path)
     try:
         subprocess.run(
@@ -206,7 +222,21 @@ def download_with_aria2(url: str, path: str) -> None:
             check=True,
             capture_output=True)
     except subprocess.CalledProcessError as e:
-        logger.error(f'Failed download from server {url!r} to {path!r} due to {e.stderr.decode("utf-8")}')
+        stderr = (e.stderr or b'').decode('utf-8', errors='replace').strip()
+        stdout = (e.stdout or b'').decode('utf-8', errors='replace').strip()
+        details = '\n'.join(part for part in (stderr, stdout) if part)
+        logger.error(
+            f'Failed download from server {url!r} to {path!r} '
+            f'(exit code {e.returncode}) due to {details}'
+        )
+        is_stale_url = (
+            e.returncode == _ARIA2_EXIT_RESOURCE_NOT_FOUND or 'status=403' in details or 'status=404' in details
+        )
+        if raise_stale_url_error and is_stale_url:
+            raise StaleDownloadUrlError(
+                f'Download URL {url!r} returned HTTP 403/404 '
+                f'(aria2c exit code {e.returncode}).'
+            ) from e
         raise
 
 
