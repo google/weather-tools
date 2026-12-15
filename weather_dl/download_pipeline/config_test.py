@@ -15,6 +15,7 @@ import calendar
 import itertools
 import os
 import unittest
+from unittest import mock
 
 import weather_dl
 from .config import optimize_selection_partition
@@ -129,3 +130,22 @@ class SelectionSyntaxTest(unittest.TestCase):
         self.assertNotIn('day', actual)
         self.assertNotIn('month', actual)
         self.assertNotIn('year', actual)
+
+    @mock.patch('weather_dl.download_pipeline.config.random.randint', side_effect=[111111, 222222])
+    def test_nocache_sets_fresh_random_value_per_call(self, mock_randint):
+        selection = {'date': ['2026-11-18'], 'nocache': '123'}
+
+        first = optimize_selection_partition(selection)
+        second = optimize_selection_partition(selection)
+
+        self.assertEqual(selection['nocache'], '123')
+        self.assertEqual(first['nocache'], '111111')
+        self.assertEqual(second['nocache'], '222222')
+        mock_randint.assert_called_with(100000, 999999)
+
+    def test_without_nocache_does_not_add_nocache(self):
+        selection = {'date': ['2026-11-18']}
+        actual = optimize_selection_partition(selection)
+
+        self.assertNotIn('nocache', selection)
+        self.assertNotIn('nocache', actual)

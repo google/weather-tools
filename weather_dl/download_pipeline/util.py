@@ -206,7 +206,13 @@ def download_with_aria2(url: str, path: str) -> None:
             check=True,
             capture_output=True)
     except subprocess.CalledProcessError as e:
-        logger.error(f'Failed download from server {url!r} to {path!r} due to {e.stderr.decode("utf-8")}')
+        stderr = (e.stderr or b'').decode('utf-8', errors='replace').strip()
+        stdout = (e.stdout or b'').decode('utf-8', errors='replace').strip()
+        details = '\n'.join(part for part in (stderr, stdout) if part)
+        logger.error(
+            f'Failed download from server {url!r} to {path!r} '
+            f'(exit code {e.returncode}) due to {details}'
+        )
         raise
 
 

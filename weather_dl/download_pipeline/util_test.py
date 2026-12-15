@@ -1,6 +1,8 @@
+import subprocess
 import unittest
+from unittest import mock
 
-from .util import fetch_geo_polygon, generate_hdate, ichunked
+from .util import download_with_aria2, fetch_geo_polygon, generate_hdate, ichunked
 
 
 # TODO(#245): Duplicate tests; remove.
@@ -99,3 +101,22 @@ class TestGenerateHdate(unittest.TestCase):
         substract_year = '4'
         expected_result = '2016-02-28'
         self.assertEqual(generate_hdate(date, substract_year), expected_result)
+
+
+class TestDownloadWithAria2(unittest.TestCase):
+    @mock.patch('subprocess.run')
+    def test_logs_exit_code_stderr_and_stdout_and_reraises(self, mock_run):
+        mock_run.side_effect = subprocess.CalledProcessError(
+            returncode=22,
+            cmd=['aria2c'],
+            output=b'The response status is not successful. status=403',
+            stderr=b'aria2 stderr detail',
+        )
+        with self.assertLogs('weather_dl.download_pipeline.util', level='ERROR') as logs:
+            with self.assertRaises(subprocess.CalledProcessError):
+                download_with_aria2('https://example.com/file.nc', '/tmp/file.nc')
+
+        joined = '\n'.join(logs.output)
+        self.assertIn('exit code 22', joined)
+        self.assertIn('status=403', joined)
+        self.assertIn('aria2 stderr detail', joined)
